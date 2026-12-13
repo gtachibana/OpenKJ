@@ -16,12 +16,35 @@ QString foldForSearch(const QString &text) {
             break;
         }
     }
-    if (ascii)
-        return text.toLower();
+    if (ascii) {
+        QString out = text.toLower();
+        // A backtick standing in for an apostrophe, as some file names have it.
+        if (out.contains('`'))
+            out.replace('`', '\'');
+        return out;
+    }
+
+    // Apostrophe look-alikes, all to the plain one. Phone keyboards turn ' into ’ as
+    // it is typed, so a singer's "it’s" never found the library's "It's" - and the
+    // library has a scattering of ’ of its own that a typed ' never found either.
+    // Done ahead of decomposition, which would turn ´ into a space and a mark.
+    static const std::array<QChar, 6> apostrophes{
+            QChar(0x2019), // ’ right single quotation mark
+            QChar(0x2018), // ‘ left single quotation mark
+            QChar(0x02BC), // ʼ modifier letter apostrophe
+            QChar(0x2032), // ′ prime
+            QChar(0x00B4), // ´ acute accent
+            QChar('`'),
+    };
+    QString source = text;
+    for (const QChar a : apostrophes) {
+        if (source.contains(a))
+            source.replace(a, '\'');
+    }
 
     // Compatibility decomposition splits "é" into "e" plus a combining accent, and also
     // flattens ligatures and full-width forms ("ﬁ" -> "fi", "Ａ" -> "A").
-    const QString decomposed = text.normalized(QString::NormalizationForm_KD);
+    const QString decomposed = source.normalized(QString::NormalizationForm_KD);
     QString out;
     out.reserve(decomposed.size());
     for (const QChar c : decomposed) {

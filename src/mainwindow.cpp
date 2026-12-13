@@ -1524,6 +1524,16 @@ void MainWindow::dbInit(const QDir &okjDataDir) {
         query.exec("PRAGMA user_version = 111");
         m_logger->info("{} DB Schema update to v111 completed", m_loggingPrefix);
     }
+    if (schemaVersion < 112) {
+        m_logger->info("{} Updating database schema to version 112", m_loggingPrefix);
+        // foldForSearch() now turns apostrophe look-alikes (’ ‘ ʼ ′ ´ `) into a plain
+        // '. Rows folded before that still hold the old form, so clear them and let the
+        // refresh below fold them again. Only the rows that have one are touched.
+        query.exec("UPDATE dbsongs SET artistfold = NULL, titlefold = NULL WHERE "
+                   "artist || title GLOB '*[' || char(8217, 8216, 700, 8242, 180, 96) || ']*'");
+        query.exec("PRAGMA user_version = 112");
+        m_logger->info("{} DB Schema update to v112 completed", m_loggingPrefix);
+    }
     if (const int folded = okj::refreshSearchFolds(); folded > 0)
         m_logger->info("{} Built search folds for {} songs", m_loggingPrefix, folded);
 }

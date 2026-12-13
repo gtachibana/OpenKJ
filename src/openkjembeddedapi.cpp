@@ -1665,7 +1665,10 @@ QByteArray OpenKJEmbeddedApi::handleLocalApiGet(const QString &path, const QUrlQ
         return jsonResponse(200, buildQueueResponse());
     }
     if (path == "/local/songs") {
-        const QString q = query.queryItemValue("q");
+        // FullyDecoded, not the default PrettyDecoded: the latter leaves reserved
+        // characters percent-encoded, and the request site sends ' as %27, so "it's"
+        // arrived as the literal term "it%27s" and matched nothing.
+        const QString q = query.queryItemValue("q", QUrl::FullyDecoded);
         return jsonResponse(200, commandSearch(QJsonObject{{"searchString", q},
                                                            {"limit", limitParam(query, 100, 500)}}));
     }
