@@ -1,4 +1,5 @@
 #include "librarymerger.h"
+#include <QUuid>
 
 #include <QDir>
 #include <QFile>
@@ -448,9 +449,7 @@ bool LibraryMerger::disposeFiles(const Conflict &conflict, const QString &review
     // audio rather than none - the Recycle Bin would not give it back.
     QString parked;
     if (!conflict.winnerAudio.isEmpty()) {
-        parked = conflict.winnerAudio + ".okjmerge";
-        if (QFile::exists(parked))
-            QFile::remove(parked);
+        parked = conflict.winnerAudio + "." + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".okjmerge";
         if (!QFile::rename(conflict.winnerAudio, parked)) {
             error = QObject::tr("could not set aside %1").arg(QFileInfo(conflict.winnerAudio).fileName());
             return false;

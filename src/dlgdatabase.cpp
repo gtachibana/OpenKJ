@@ -201,7 +201,13 @@ void DlgDatabase::scan(bool scanAllPaths)
         QPushButton *yesButton = msgBox.addButton(QMessageBox::Yes);
         msgBox.exec();
         if (msgBox.clickedButton() == yesButton) {
+            connect(&updater, &DbUpdater::errorsGenerated, this, &DlgDatabase::showDbUpdateErrors);
             updater.removeMissingFilesFromDatabase();
+            if (updater.missingFilesCount() > 0) {
+                dbUpdateDlg->hide();
+                emit databaseUpdateComplete();
+                return;
+            }
         }
     }
 
@@ -344,7 +350,7 @@ void DlgDatabase::on_btnReorganize_clicked()
         QMessageBox msgBox;
         msgBox.setText(tr("Reorganize finished with errors"));
         msgBox.setInformativeText(tr("Some songs could not be moved and were left where they were. "
-                                     "The moves that did succeed are listed in:\n%1").arg(reorganizer.journalPath()));
+                                     "Check the recovery journal for original and destination paths:\n%1").arg(reorganizer.journalPath()));
         msgBox.setDetailedText(reorganizer.errors().join("\n"));
         msgBox.setIcon(QMessageBox::Warning);
         msgBox.exec();

@@ -63,8 +63,7 @@ public:
 
     [[nodiscard]] const QStringList &errors() const { return m_errors; }
 
-    // CSV of every completed move, written as execute() runs so a partial run
-    // can be traced or undone by hand.
+    // Recovery CSV. After interruption the last batch may include planned moves.
     [[nodiscard]] const QString &journalPath() const { return m_journalPath; }
 
     static QString schemeName(Scheme scheme);

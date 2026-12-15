@@ -777,7 +777,7 @@ MainWindow::MainWindow(QWidget *parent) :
     m_logger->info("{} Initial UI setup complete", m_loggingPrefix);
     QApplication::processEvents();
     appFontChanged(m_settings.applicationFont());
-    QTimer::singleShot(500, [&]() {
+    QTimer::singleShot(500, this, [this]() {
         autosizeViews();
         autosizeBmViews();
     });
@@ -947,13 +947,13 @@ void MainWindow::loadSettings() {
             break;
     }
     comboBoxBmPlaylistsIndexChanged(m_settings.bmPlaylistIndex());
-    QTimer::singleShot(250, [&]() {
+    QTimer::singleShot(250, this, [this]() {
         m_settings.restoreWindowState(this);
         m_initialUiSetupDone = true;
         rotationDataChanged();
     });
     if (m_settings.bmAutoStart()) {
-        QTimer::singleShot(1000, [&]() {
+        QTimer::singleShot(1000, this, [this]() {
             if (m_tableModelPlaylistSongs.rowCount() > 0)
             {
                 m_tableModelPlaylistSongs.setCurrentPosition(0);
@@ -974,7 +974,7 @@ void MainWindow::loadSettings() {
     }
     // Without this, QAction items aren't getting set properly on program startup.  Not sure why, but it must be
     // something to do with it needing to be set after the window is finished building.
-    QTimer::singleShot(250, [&] () {
+    QTimer::singleShot(250, this, [this]() {
         appFontChanged(m_settings.applicationFont());
         m_settings.restoreColumnWidths(ui->tableViewDB);
         m_settings.restoreColumnWidths(ui->tableViewQueue);
@@ -1816,6 +1816,12 @@ void MainWindow::databaseCleared() {
 }
 
 void MainWindow::buttonStopClicked() {
+    // A second Stop during the countdown cancels the pending start.
+    if (m_timerKaraokeAA.isActive()) {
+        m_timerKaraokeAA.stop();
+        cdgWindow->showAlert(false);
+        return;
+    }
     if (m_mediaBackendKar.state() == MediaBackend::PlayingState) {
         if (m_settings.showSongPauseStopWarning()) {
             QMessageBox msgBox(this);
@@ -1835,7 +1841,8 @@ void MainWindow::buttonStopClicked() {
             }
         }
     }
-    m_kAASkip = true;
+    // Let the stopped-state handler honor the auto-advance setting.
+    m_kAASkip = false;
     cdgWindow->showAlert(false);
     audioRecorder.stop();
     if (m_settings.bmKCrossFade()) {
@@ -2274,7 +2281,7 @@ void MainWindow::spinBoxKeyValueChanged(const int &arg1) {
         ui->spinBoxKey->setPrefix("+");
     else
         ui->spinBoxKey->setPrefix("");
-    QTimer::singleShot(20, [&]() {
+    QTimer::singleShot(20, this, [this]() {
         ui->spinBoxKey->findChild<QLineEdit *>()->deselect();
     });
 }
@@ -2285,10 +2292,7 @@ void MainWindow::applyApiPitchChange(const int semitones) {
     ui->spinBoxKey->setValue(std::clamp(semitones, -12, 12));
 }
 
-// A singer ending their own song from their phone. Pointedly not buttonStopClicked():
-// that one is the KJ pulling the plug and sets m_kAASkip so the show stops dead here.
-// Bailing out of your own song should look to everyone else exactly like the track
-// running out, so leave autoplay alone and let the rotation move on.
+// Only the singer can flag a newly downloaded video for early eviction.
 void MainWindow::skipCurrentSongViaApi() {
     if (m_mediaBackendKar.state() != MediaBackend::PlayingState &&
         m_mediaBackendKar.state() != MediaBackend::PausedState) {
@@ -2419,9 +2423,9 @@ void MainWindow::karaokeMediaBackend_stateChanged(const MediaBackend::State &sta
     m_lazyGainUpdater->setPlaybackActive(state == MediaBackend::PlayingState);
     if (state == MediaBackend::StoppedState) {
         m_logger->info("{} MainWindow - audio backend state is now STOPPED", m_loggingPrefix);
-        if (ui->labelTotalTime->text() == "0:00") {
+        // A video can be playing before the demuxer reports its duration.
+        if (m_lastAudioState == MediaBackend::StoppedState)
             return;
-        }
         m_logger->info("{} KAudio entered StoppedState", m_loggingPrefix);
         audioRecorder.stop();
         ui->labelArtist->setText("None");
@@ -2437,7 +2441,7 @@ void MainWindow::karaokeMediaBackend_stateChanged(const MediaBackend::State &sta
         ui->pushButtonKeyUp->setEnabled(false);
         ui->pushButtonTempoDn->setEnabled(false);
         ui->pushButtonTempoUp->setEnabled(false);
-        if (state == m_lastAudioState || m_k2kTransition)
+        if (m_k2kTransition)
             return;
         m_lastAudioState = state;
         m_mediaBackendBm.fadeIn(false);
@@ -3858,7 +3862,7 @@ void MainWindow::setMultiUnplayed() {
 
 void MainWindow::spinBoxTempoValueChanged(const int &arg1) {
     m_mediaBackendKar.setTempo(arg1);
-    QTimer::singleShot(20, [&]() {
+    QTimer::singleShot(20, this, [this]() {
         ui->spinBoxTempo->findChild<QLineEdit *>()->deselect();
     });
 }
@@ -4571,7 +4575,7 @@ void MainWindow::actionVideoSmallTriggered() {
     ui->mediaFrame->setMaximumWidth(300);
     ui->mediaFrame->setMinimumWidth(300);
     m_settings.setMainWindowVideoSize(Settings::Small);
-    QTimer::singleShot(15, [&]() { autosizeViews(); });
+    QTimer::singleShot(15, this, [this]() { autosizeViews(); });
 }
 
 void MainWindow::actionVideoMediumTriggered() {
@@ -4582,7 +4586,7 @@ void MainWindow::actionVideoMediumTriggered() {
     ui->mediaFrame->setMaximumWidth(430);
     ui->mediaFrame->setMinimumWidth(430);
     m_settings.setMainWindowVideoSize(Settings::Medium);
-    QTimer::singleShot(15, [&]() { autosizeViews(); });
+    QTimer::singleShot(15, this, [this]() { autosizeViews(); });
 }
 
 void MainWindow::actionVideoLargeTriggered() {
@@ -4593,7 +4597,7 @@ void MainWindow::actionVideoLargeTriggered() {
     ui->mediaFrame->setMaximumWidth(560);
     ui->mediaFrame->setMinimumWidth(560);
     m_settings.setMainWindowVideoSize(Settings::Large);
-    QTimer::singleShot(15, [&]() { autosizeViews(); });
+    QTimer::singleShot(15, this, [this]() { autosizeViews(); });
 }
 
 void MainWindow::actionKaraokeTorture() {
@@ -5099,7 +5103,7 @@ void MainWindow::actionBurnInEosJump() {
         emit ui->tableViewQueue->doubleClicked(idx);
         ui->tableViewQueue->selectRow(idx.row());
         playing = true;
-        QTimer::singleShot(500, [&]() {
+        QTimer::singleShot(500, this, [this]() {
             auto duration = m_mediaBackendKar.duration();
             auto jumpPoint = duration - 10000;
             m_mediaBackendKar.setPosition(jumpPoint);

@@ -20,6 +20,8 @@
 
 #define SQL(...) #__VA_ARGS__
 #include "dbupdater.h"
+#include "okjutil.h"
+#include <QHash>
 #include <array>
 #include <QSqlQuery>
 #include <QFileInfo>
@@ -155,6 +157,7 @@ void DbUpdater::addFilesToDatabase(const QList<QString> &files)
                 filename = :filename,
                 duration = :duration,
                 searchstring = :searchstring
+            WHERE dbSongs.discid IS NOT '!!YOUTUBE!!'
            ));
 
     MzArchive archive;
@@ -230,18 +233,30 @@ void DbUpdater::removeMissingFilesFromDatabase()
     emit stateChanged("Removing missing files from database...");
 
     QSqlQuery query;
-    query.exec("BEGIN TRANSACTION");
-    query.prepare("DELETE FROM dbSongs WHERE [songid] = :id");
-
-    foreach(const int id, m_missingFilesSongIds) {
+    if (!query.exec("BEGIN TRANSACTION")) {
+        emit errorsGenerated(QStringList{query.lastError().text()});
+        return;
+    }
+    const auto abortCleanup = [&]() {
+        const auto error = query.lastError().text();
+        query.exec("ROLLBACK");
+        emit errorsGenerated(QStringList{error});
+    };
+    if (!query.prepare("DELETE FROM dbSongs WHERE songid = :id"))
+        return abortCleanup();
+    for (const int id : m_missingFilesSongIds) {
         query.bindValue(":id", id);
-        query.exec();
+        if (!query.exec())
+            return abortCleanup();
     }
 
-    query.exec("DELETE FROM queueSongs WHERE [song] NOT IN (SELECT [songid] FROM dbSongs)");
-    query.exec("DELETE FROM regularSongs WHERE [songid] NOT IN (SELECT [songid] FROM dbSongs)");
-
-    query.exec("COMMIT");
+    if (!query.exec("DELETE FROM queueSongs WHERE song NOT IN (SELECT songid FROM dbSongs)") ||
+        !query.exec("DELETE FROM regularSongs WHERE songid NOT IN (SELECT songid FROM dbSongs)") ||
+        !query.exec("WITH ranked AS (SELECT qsongid, ROW_NUMBER() OVER "
+                    "(PARTITION BY singer ORDER BY position, qsongid) - 1 AS pos FROM queuesongs) "
+                    "UPDATE queuesongs SET position = (SELECT pos FROM ranked WHERE ranked.qsongid = queuesongs.qsongid)") ||
+        !query.exec("COMMIT"))
+        return abortCleanup();
     m_missingFilesSongIds.clear();
 }
 
@@ -330,6 +345,11 @@ void DbUpdater::DiskEnumerator::readNextDiskFile()
                 // keep looking - advance to the next audio file in the list
                 m_i_aud++;
             }
+#ifdef Q_OS_WIN
+            // Confirm actual filesystem behavior for mixed-case companions.
+            if (invalid_file_found)
+                invalid_file_found = findMatchingAudioFile(CurrentFile).isEmpty();
+#endif
         }
         else {
             invalid_file_found = false;
@@ -342,12 +362,12 @@ void DbUpdater::DiskEnumerator::readNextDiskFile()
 void DbUpdater::DbEnumerator::prepareQuery(bool limitToPaths)
 {
     if (!limitToPaths) {
-        m_dbSongs.prepare("SELECT songid, path, CASE discid WHEN '!!DROPPED!!' THEN 1 ELSE 0 END FROM dbsongs ORDER BY path");
+        m_dbSongs.prepare("SELECT songid, path, CASE discid WHEN '!!DROPPED!!' THEN 1 ELSE 0 END FROM dbsongs WHERE discid IS NOT '!!YOUTUBE!!' ORDER BY path");
     }
     else {
         QStringList sql_path_filter;
         for(int i = 0; i < m_parent.m_paths.size(); i++) {
-            sql_path_filter.append(QString("path LIKE :pathfilter%1").arg(i));
+            sql_path_filter.append(QString("path LIKE :pathfilter%1 ESCAPE '!'").arg(i));
         }
 
         // No paths means no rows, and it has to be said in SQL that parses. Joining an
@@ -357,10 +377,12 @@ void DbUpdater::DbEnumerator::prepareQuery(bool limitToPaths)
         if (sql_path_filter.isEmpty())
             sql_path_filter.append("0");
 
-        m_dbSongs.prepare("SELECT songid, path, CASE discid WHEN '!!DROPPED!!' THEN 1 ELSE 0 END FROM dbsongs WHERE " + sql_path_filter.join(" OR ") + " ORDER BY path");
+        m_dbSongs.prepare("SELECT songid, path, CASE discid WHEN '!!DROPPED!!' THEN 1 ELSE 0 END FROM dbsongs WHERE discid IS NOT '!!YOUTUBE!!' AND (" + sql_path_filter.join(" OR ") + ") ORDER BY path");
         for(int i = 0; i < m_parent.m_paths.size(); i++) {
             auto key = QString(":pathfilter%1").arg(i);
-            m_dbSongs.bindValue(key, m_parent.m_paths[i] + "%");
+            QString prefix = m_parent.m_paths[i];
+            prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_");
+            m_dbSongs.bindValue(key, prefix + "%");
         }
     }
     m_dbSongs.exec();
@@ -422,25 +444,25 @@ void DbUpdater::fixMissingFiles(QVector<DbSongRecord> &filesMissingOnDisk, QStri
     int count{0};
     qInfo() << "Looking for missing files";
 
-    QVector<QPair<QString, QString>> filesOnDiskByFilename;
-    filesOnDiskByFilename.reserve(newFilesOnDisk.size());
+    // Only a one-to-one basename match can preserve an existing song id.
+    QHash<QString, QString> candidates;
+    QHash<QString, int> missingCounts;
+    for (const auto &file : filesMissingOnDisk)
+        ++missingCounts[QFileInfo(file.path).fileName().toCaseFolded()];
     for (const auto &path : newFilesOnDisk) {
-        filesOnDiskByFilename.append({QFileInfo(path).fileName(), path});
+        const auto name = QFileInfo(path).fileName().toCaseFolded();
+        if (missingCounts.value(name) == 1)
+            candidates.insert(name, candidates.contains(name) ? QString() : path);
     }
-
-    auto caseInsensitiveSort = [](const QPair<QString, QString> &a, const QString &b) -> bool {
-        return QString::compare(a.first, b, Qt::CaseInsensitive) < 0;
-    };
-    auto caseInsensitiveSortPair = [](const QPair<QString, QString> &a, const QPair<QString, QString> &b) -> bool {
-        return QString::compare(a.first, b.first, Qt::CaseInsensitive) < 0;
-    };
-
-    std::sort(filesOnDiskByFilename.begin(), filesOnDiskByFilename.end(), caseInsensitiveSortPair);
 
     // Copy records that are still missing to a new list instead of removing them from filesMissingOnDisk. It's faster that way.
     QVector<DbSongRecord> filesMissingOnDisk_still;
     QSqlQuery query;
-    query.exec("BEGIN TRANSACTION");
+    if (!query.exec("BEGIN TRANSACTION")) {
+        m_errors.append(query.lastError().text());
+        return;
+    }
+    QStringList matchedPaths;
     query.prepare("UPDATE dbsongs SET path = :newpath WHERE songid = :id");
 
     foreach(auto missingFile, filesMissingOnDisk) {
@@ -451,19 +473,18 @@ void DbUpdater::fixMissingFiles(QVector<DbSongRecord> &filesMissingOnDisk, QStri
         QApplication::processEvents();
 
         bool matchFound = false;
-        auto filenameWithoutPath = QFileInfo(missingFile.path).fileName();
-        auto const lb = std::lower_bound(filesOnDiskByFilename.begin(), filesOnDiskByFilename.end(), filenameWithoutPath, caseInsensitiveSort);
-        if (lb != filesOnDiskByFilename.end() && QString::compare(lb->first, filenameWithoutPath, Qt::CaseInsensitive) == 0) {
-            query.bindValue(":newpath", lb->second);
+        const auto match = candidates.take(QFileInfo(missingFile.path).fileName().toCaseFolded());
+        if (!match.isEmpty()) {
+            query.bindValue(":newpath", match);
             query.bindValue(":id", missingFile.id);
 
             if (query.exec()) {
                 emit progressMessage("Found match! Modifying existing song.");
                 qInfo() << "Missing file found at new location";
                 qInfo() << "  old: " << missingFile.path;
-                qInfo() << "  new: " << lb->second;
+                qInfo() << "  new: " << match;
 
-                newFilesOnDisk.removeOne(lb->second);
+                matchedPaths.append(match);
                 matchFound = true;
             }
             else {
@@ -480,7 +501,13 @@ void DbUpdater::fixMissingFiles(QVector<DbSongRecord> &filesMissingOnDisk, QStri
             emit progressChanged(count, filesMissingOnDisk.size());
         }
     }
-    query.exec("COMMIT");
+    if (!query.exec("COMMIT")) {
+        m_errors.append(query.lastError().text());
+        query.exec("ROLLBACK");
+        return;
+    }
+    for (const auto &path : matchedPaths)
+        newFilesOnDisk.removeOne(path);
     filesMissingOnDisk = filesMissingOnDisk_still;
 }
 

@@ -196,9 +196,6 @@ bool LibraryReorganizer::repointDatabase(const QString &oldPath, const QString &
             QStringLiteral("UPDATE historySongs SET filepath = :new WHERE filepath = :old")
     };
 
-    QSqlQuery savepoint;
-    savepoint.exec("SAVEPOINT song");
-
     for (const auto &statement : statements) {
         QSqlQuery query;
         query.prepare(statement);
@@ -206,13 +203,10 @@ bool LibraryReorganizer::repointDatabase(const QString &oldPath, const QString &
         query.bindValue(":old", oldPath);
         if (!query.exec()) {
             error = query.lastError().text();
-            savepoint.exec("ROLLBACK TO song");
-            savepoint.exec("RELEASE song");
             return false;
         }
     }
 
-    savepoint.exec("RELEASE song");
     return true;
 }
 
@@ -226,82 +220,82 @@ bool LibraryReorganizer::execute(const Plan &plan) {
     m_journalPath = dataDir.absoluteFilePath(
             "reorg-" + QDateTime::currentDateTime().toString("yyyyMMdd-hhmmss") + ".csv");
     QFile journal(m_journalPath);
-    const bool journalOpen = journal.open(QIODevice::WriteOnly | QIODevice::Text);
-    QTextStream journalStream(&journal);
-    if (journalOpen)
-        journalStream << "old_path,new_path\n";
-    else
-        m_logger->warn("{} Could not open move journal for writing: {}", m_loggingPrefix, m_journalPath.toStdString());
+    if (!journal.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+        m_errors.append(tr("Cannot create move journal %1: %2").arg(m_journalPath, journal.errorString()));
+        return false;
+    }
 
     emit stateChanged(tr("Moving files..."));
-    QApplication::processEvents();
-
-    QSqlQuery transaction;
-    transaction.exec("BEGIN TRANSACTION");
-
-    int moved{0};
-    int sinceCommit{0};
-    for (const auto &move : plan.moves) {
-        const QString targetDir = QFileInfo(move.toMain).absolutePath();
-        if (!QDir().mkpath(targetDir)) {
-            m_errors.append(tr("Could not create directory: %1").arg(targetDir));
-            break;
-        }
-
-        if (!QFile::rename(move.fromMain, move.toMain)) {
-            m_errors.append(tr("Could not move %1").arg(move.fromMain));
-            continue;
-        }
-        if (!move.fromAudio.isEmpty() && !QFile::rename(move.fromAudio, move.toAudio)) {
-            // Never leave a CDG separated from its audio - put it back.
-            QFile::rename(move.toMain, move.fromMain);
-            m_errors.append(tr("Could not move %1, left the song where it was").arg(move.fromAudio));
-            continue;
-        }
-
-        QString dbError;
-        if (!repointDatabase(move.fromMain, move.toMain, dbError)) {
-            // Never leave the database pointing at a path that no longer exists.
-            QFile::rename(move.toMain, move.fromMain);
+    int moved = 0;
+    const int total = static_cast<int>(plan.moves.size());
+    while (moved < total) {
+        const int end = std::min(moved + commitBatchSize, total);
+        const auto offset = journal.pos();
+        QByteArray records;
+        if (!moved)
+            records = "old_path,new_path\n";
+        const auto record = [&](const QString &from, const QString &to) {
+            records += (csvEscape(from) + ',' + csvEscape(to) + '\n').toUtf8();
+        };
+        for (int i = moved; i < end; ++i) {
+            const auto &move = plan.moves[i];
+            record(move.fromMain, move.toMain);
             if (!move.fromAudio.isEmpty())
-                QFile::rename(move.toAudio, move.fromAudio);
-            m_errors.append(tr("Database update failed for %1 (%2), left the song where it was")
-                                    .arg(move.fromMain, dbError));
-            continue;
+                record(move.fromAudio, move.toAudio);
         }
 
-        if (journalOpen) {
-            journalStream << csvEscape(move.fromMain) << ',' << csvEscape(move.toMain) << '\n';
-            if (!move.fromAudio.isEmpty())
-                journalStream << csvEscape(move.fromAudio) << ',' << csvEscape(move.toAudio) << '\n';
+        QSqlQuery transaction;
+        if (!transaction.exec("BEGIN TRANSACTION")) {
+            m_errors.append(transaction.lastError().text());
+            return false;
         }
+        // Write the recovery paths before the first rename. Only the current
+        // batch can be uncommitted if the application exits unexpectedly.
+        std::vector<std::pair<QString, QString>> pending;
+        const auto abortBatch = [&](const QString &reason) {
+            m_errors.append(reason);
+            if (!transaction.exec("ROLLBACK"))
+                m_errors.append(tr("Database rollback failed: %1").arg(transaction.lastError().text()));
+            bool restored = true;
+            for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
+                if (!QFile::rename(it->second, it->first)) {
+                    restored = false;
+                    m_errors.append(tr("Could not restore %1 from %2").arg(it->first, it->second));
+                }
+            }
+            if (restored && !journal.resize(offset))
+                m_errors.append(tr("Could not remove rolled-back entries from %1").arg(m_journalPath));
+            return false;
+        };
+        if (journal.write(records) != records.size() || !journal.flush())
+            return abortBatch(tr("Failed to write move journal %1").arg(m_journalPath));
 
-        moved++;
-        sinceCommit++;
-        if (sinceCommit >= commitBatchSize) {
-            transaction.exec("COMMIT");
-            if (journalOpen)
-                journalStream.flush();
-            transaction.exec("BEGIN TRANSACTION");
-            sinceCommit = 0;
+        const auto relocate = [&](const QString &from, const QString &to) {
+            if (!QFile::rename(from, to))
+                return false;
+            pending.emplace_back(from, to);
+            return true;
+        };
+        for (int i = moved; i < end; ++i) {
+            const auto &move = plan.moves[i];
+            const QString dir = QFileInfo(move.toMain).absolutePath();
+            if (!QDir().mkpath(dir))
+                return abortBatch(tr("Could not create directory %1").arg(dir));
+            if (!relocate(move.fromMain, move.toMain))
+                return abortBatch(tr("Could not move %1").arg(move.fromMain));
+            if (!move.fromAudio.isEmpty() && !relocate(move.fromAudio, move.toAudio))
+                return abortBatch(tr("Could not move %1").arg(move.fromAudio));
+            QString error;
+            if (!repointDatabase(move.fromMain, move.toMain, error))
+                return abortBatch(tr("Database update failed for %1 (%2)").arg(move.fromMain, error));
         }
-
-        if (moved % 100 == 0) {
-            emit progressChanged(moved, static_cast<int>(plan.moves.size()));
-            emit progressMessage(tr("Moved %1 of %2 songs...").arg(moved).arg(plan.moves.size()));
-            QApplication::processEvents();
-        }
+        if (!transaction.exec("COMMIT"))
+            return abortBatch(tr("Database commit failed: %1").arg(transaction.lastError().text()));
+        moved = end;
+        emit progressChanged(moved, total);
+        emit progressMessage(tr("Moved %1 of %2 songs...").arg(moved).arg(total));
+        QApplication::processEvents();
     }
-
-    transaction.exec("COMMIT");
-    if (journalOpen) {
-        journalStream.flush();
-        journal.close();
-    }
-
-    emit progressChanged(static_cast<int>(plan.moves.size()), static_cast<int>(plan.moves.size()));
     emit stateChanged(tr("Move complete."));
-    m_logger->info("{} Moved {} of {} songs, {} errors", m_loggingPrefix, moved, plan.moves.size(), m_errors.size());
-
-    return m_errors.isEmpty();
+    return true;
 }

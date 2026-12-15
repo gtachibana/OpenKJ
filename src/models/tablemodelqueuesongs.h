@@ -63,7 +63,7 @@ public:
     void setKey(int songId, int semitones);
     void setPlayed(int qSongId, bool played = true);
     void removeAll();
-    void commitChanges();
+    void commitChanges(std::vector<okj::QueueSong> songs);
     [[nodiscard]] static bool singerHasUnplayedSong(int singerId, int songId);
 
 private:

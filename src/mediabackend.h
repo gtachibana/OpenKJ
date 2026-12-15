@@ -201,6 +201,7 @@ private:
     int m_silenceDuration{0};
     long m_positionWatchdogLastPos{0};
     int m_positionWatchdogHungCycles{0};
+    bool m_buffering{false};
     bool m_playbackProgressed{false};
     qint64 m_lastReportedDuration{-1};
 

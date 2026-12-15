@@ -228,10 +228,10 @@ int TableModelQueueSongs::getKey(const int songId) {
 void TableModelQueueSongs::move(const int oldPosition, const int newPosition) {
     if (oldPosition == newPosition)
         return;
-    emit layoutAboutToBeChanged();
+    auto songs = m_songs;
     if (oldPosition > newPosition) {
         // moving up
-        std::for_each(m_songs.begin(), m_songs.end(), [&oldPosition, &newPosition](okj::QueueSong &song) {
+        std::for_each(songs.begin(), songs.end(), [&oldPosition, &newPosition](okj::QueueSong &song) {
             if (song.position == oldPosition)
                 song.position = newPosition;
             else if (song.position >= newPosition && song.position < oldPosition)
@@ -239,19 +239,17 @@ void TableModelQueueSongs::move(const int oldPosition, const int newPosition) {
         });
     } else {
         // moving down
-        std::for_each(m_songs.begin(), m_songs.end(), [&oldPosition, &newPosition](okj::QueueSong &song) {
+        std::for_each(songs.begin(), songs.end(), [&oldPosition, &newPosition](okj::QueueSong &song) {
             if (song.position == oldPosition)
                 song.position = newPosition;
             else if (song.position > oldPosition && song.position <= newPosition)
                 song.position--;
         });
     }
-    std::sort(m_songs.begin(), m_songs.end(), [](okj::QueueSong &a, okj::QueueSong &b) {
+    std::sort(songs.begin(), songs.end(), [](okj::QueueSong &a, okj::QueueSong &b) {
         return (a.position < b.position);
     });
-    emit layoutChanged();
-    commitChanges();
-    emit queueModified(m_curSingerId);
+    commitChanges(std::move(songs));
 }
 
 void TableModelQueueSongs::moveSongId(const int songId, const int newPosition) {
@@ -282,7 +280,10 @@ int TableModelQueueSongs::add(const int songId) {
     query.bindValue(":key", 0);
     query.bindValue(":played", false);
     query.bindValue(":position", (int) m_songs.size());
-    query.exec();
+    if (!query.exec()) {
+        m_logger->error("{} Queue insert failed: {}", m_loggingPrefix, query.lastError().text());
+        return -1;
+    }
     auto queueSongId = query.lastInsertId().toInt();
     emit layoutAboutToBeChanged();
     m_songs.emplace_back(okj::QueueSong{
@@ -311,18 +312,16 @@ void TableModelQueueSongs::insert(const int songId, const int position) {
 }
 
 void TableModelQueueSongs::remove(const int songId) {
-    emit layoutAboutToBeChanged();
-    auto it = std::remove_if(m_songs.begin(), m_songs.end(), [&songId](okj::QueueSong &song) {
+    auto songs = m_songs;
+    auto it = std::remove_if(songs.begin(), songs.end(), [&songId](okj::QueueSong &song) {
         return (song.id == songId);
     });
-    m_songs.erase(it, m_songs.end());
+    songs.erase(it, songs.end());
     int pos{0};
-    std::for_each(m_songs.begin(), m_songs.end(), [&pos](okj::QueueSong &song) {
+    std::for_each(songs.begin(), songs.end(), [&pos](okj::QueueSong &song) {
         song.position = pos++;
     });
-    emit layoutChanged();
-    commitChanges();
-    emit queueModified(m_curSingerId);
+    commitChanges(std::move(songs));
 }
 
 void TableModelQueueSongs::setKey(const int songId, const int semitones) {
@@ -330,7 +329,10 @@ void TableModelQueueSongs::setKey(const int songId, const int semitones) {
     query.prepare("UPDATE queuesongs SET keychg = :key WHERE qsongid = :id");
     query.bindValue(":id", songId);
     query.bindValue(":key", semitones);
-    query.exec();
+    if (!query.exec()) {
+        m_logger->error("{} Queue update failed: {}", m_loggingPrefix, query.lastError().text());
+        return;
+    }
     auto it = std::find_if(m_songs.begin(), m_songs.end(), [&songId](okj::QueueSong &song) {
         return (song.id == songId);
     });
@@ -347,7 +349,10 @@ void TableModelQueueSongs::setPlayed(const int songId, const bool played) {
     query.prepare("UPDATE queuesongs SET played = :played WHERE qsongid = :id");
     query.bindValue(":id", songId);
     query.bindValue(":played", played);
-    query.exec();
+    if (!query.exec()) {
+        m_logger->error("{} Queue update failed: {}", m_loggingPrefix, query.lastError().text());
+        return;
+    }
     auto it = std::find_if(m_songs.begin(), m_songs.end(), [&songId](okj::QueueSong &song) {
         return (song.id == songId);
     });
@@ -360,35 +365,53 @@ void TableModelQueueSongs::setPlayed(const int songId, const bool played) {
 }
 
 void TableModelQueueSongs::removeAll() {
-    emit layoutAboutToBeChanged();
     QSqlQuery query;
     query.prepare("DELETE FROM queuesongs WHERE singer = :singerId");
     query.bindValue(":singerId", m_curSingerId);
-    query.exec();
+    if (!query.exec()) {
+        m_logger->error("{} Queue update failed: {}", m_loggingPrefix, query.lastError().text());
+        return;
+    }
+    emit layoutAboutToBeChanged();
     m_songs.clear();
     m_songs.shrink_to_fit();
     emit layoutChanged();
     emit queueModified(m_curSingerId);
 }
 
-void TableModelQueueSongs::commitChanges() {
+void TableModelQueueSongs::commitChanges(std::vector<okj::QueueSong> songs) {
     QSqlQuery query;
-    query.exec("BEGIN TRANSACTION");
+    if (!query.exec("BEGIN TRANSACTION")) {
+        m_logger->error("{} Queue transaction failed: {}", m_loggingPrefix, query.lastError().text());
+        return;
+    }
+    const auto rollback = [&]() {
+        m_logger->error("{} Queue write failed: {}", m_loggingPrefix, query.lastError().text());
+        if (!query.exec("ROLLBACK"))
+            m_logger->error("{} Queue rollback failed: {}", m_loggingPrefix, query.lastError().text());
+    };
     query.prepare("DELETE FROM queuesongs WHERE singer = :singerId");
     query.bindValue(":singerId", m_curSingerId);
-    query.exec();
+    if (!query.exec())
+        return rollback();
     query.prepare("INSERT INTO queuesongs (qsongid,singer,song,artist,title,discid,path,keychg,played,position) "
                   "VALUES(:id,:singerId,:songId,:songId,:songId,:songId,:songId,:key,:played,:position)");
-    std::for_each(m_songs.begin(), m_songs.end(), [&](okj::QueueSong &song) {
+    for (const auto &song : songs) {
         query.bindValue(":id", song.id);
         query.bindValue(":singerId", song.singerId);
         query.bindValue(":songId", song.dbSongId);
         query.bindValue(":key", song.keyChange);
         query.bindValue(":played", song.played);
         query.bindValue(":position", song.position);
-        query.exec();
-    });
-    query.exec("COMMIT");
+        if (!query.exec())
+            return rollback();
+    }
+    if (!query.exec("COMMIT"))
+        return rollback();
+    emit layoutAboutToBeChanged();
+    m_songs = std::move(songs);
+    emit layoutChanged();
+    emit queueModified(m_curSingerId);
 }
 
 bool TableModelQueueSongs::singerHasUnplayedSong(const int singerId, const int songId) {
@@ -419,7 +442,8 @@ void TableModelQueueSongs::songAddSlot(int songId, int singerId, int keyChg) {
     }
     if (singerId == m_curSingerId) {
         int queueSongId = add(songId);
-        setKey(queueSongId, keyChg);
+        if (queueSongId >= 0)
+            setKey(queueSongId, keyChg);
     } else {
         int newPos{0};
         okj::KaraokeSong ksong = m_karaokeSongsModel.getSong(songId);
@@ -431,9 +455,10 @@ void TableModelQueueSongs::songAddSlot(int songId, int singerId, int keyChg) {
         QSqlQuery query;
         query.prepare("SELECT COUNT(qsongid) FROM queuesongs WHERE singer = :singerId");
         query.bindValue(":singerId", singerId);
-        query.exec();
-        if (auto error = query.lastError(); error.type() != QSqlError::NoError)
-            m_logger->error("{} DB error: {}", m_loggingPrefix, error.text());
+        if (!query.exec()) {
+            m_logger->error("{} Queue query failed: {}", m_loggingPrefix, query.lastError().text());
+            return;
+        }
         if (query.first())
             newPos = query.value(0).toInt();
         query.prepare("INSERT INTO queuesongs (singer,song,artist,title,discid,path,keychg,played,position) "
@@ -443,9 +468,10 @@ void TableModelQueueSongs::songAddSlot(int songId, int singerId, int keyChg) {
         query.bindValue(":key", keyChg);
         query.bindValue(":played", false);
         query.bindValue(":position", newPos);
-        query.exec();
-        if (auto error = query.lastError(); error.type() != QSqlError::NoError)
-            m_logger->error("{} DB error: {}", m_loggingPrefix, error.text());
+        if (!query.exec()) {
+            m_logger->error("{} Queue query failed: {}", m_loggingPrefix, query.lastError().text());
+            return;
+        }
         emit songAdded(singerId);
     }
 }
@@ -519,7 +545,6 @@ bool TableModelQueueSongs::dropMimeData(const QMimeData *data, Qt::DropAction ac
             // moving up
             emit qSongsMoved(dropRow, 0, dropRow + ids.size() - 1, columnCount() - 1);
         }
-        commitChanges();
         return true;
     }
     if (data->hasFormat("integer/songid")) {
@@ -534,7 +559,6 @@ bool TableModelQueueSongs::dropMimeData(const QMimeData *data, Qt::DropAction ac
         QByteArray bytedata = data->data("integer/songid");
         songid = QString(bytedata.data()).toInt();
         insert(songid, static_cast<int>(dropRow));
-        commitChanges();
         return true;
     } else if (data->hasFormat("text/uri-list")) {
         QList<QUrl> items = data->urls();
@@ -549,7 +573,6 @@ bool TableModelQueueSongs::dropMimeData(const QMimeData *data, Qt::DropAction ac
             }
             emit filesDroppedOnSinger(items, m_curSingerId, static_cast<int>(droprow));
         }
-        commitChanges();
         return true;
     }
     return false;
@@ -565,9 +588,9 @@ Qt::ItemFlags TableModelQueueSongs::flags([[maybe_unused]]const QModelIndex &ind
 }
 
 void TableModelQueueSongs::sort(int column, Qt::SortOrder order) {
-    emit layoutAboutToBeChanged();
+    auto songs = m_songs;
     if (order == Qt::AscendingOrder) {
-        std::sort(m_songs.begin(), m_songs.end(), [&column](okj::QueueSong &a, okj::QueueSong &b) {
+        std::sort(songs.begin(), songs.end(), [&column](okj::QueueSong &a, okj::QueueSong &b) {
             switch (column) {
                 case COL_ARTIST:
                     return (a.artist < b.artist);
@@ -584,7 +607,7 @@ void TableModelQueueSongs::sort(int column, Qt::SortOrder order) {
             }
         });
     } else {
-        std::sort(m_songs.rbegin(), m_songs.rend(), [&column](okj::QueueSong &a, okj::QueueSong &b) {
+        std::sort(songs.rbegin(), songs.rend(), [&column](okj::QueueSong &a, okj::QueueSong &b) {
             switch (column) {
                 case COL_ARTIST:
                     return (a.artist < b.artist);
@@ -602,11 +625,10 @@ void TableModelQueueSongs::sort(int column, Qt::SortOrder order) {
         });
     }
     int pos{0};
-    std::for_each(m_songs.begin(), m_songs.end(), [&pos](okj::QueueSong &song) {
+    std::for_each(songs.begin(), songs.end(), [&pos](okj::QueueSong &song) {
         song.position = pos++;
     });
-    emit layoutChanged();
-    commitChanges();
+    commitChanges(std::move(songs));
 }
 
 void TableModelQueueSongs::setFont(const QFont &font) {

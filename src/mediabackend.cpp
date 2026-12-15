@@ -308,6 +308,7 @@ void MediaBackend::resetPipeline()
     gst_element_set_state(m_pipeline, GST_STATE_NULL);
 
     m_hasVideo = false;
+    m_buffering = false;
     m_playbackProgressed = false;
     m_positionWatchdogHungCycles = 0;
     m_lastReportedDuration = -1;
@@ -536,18 +537,19 @@ void MediaBackend::timerSlow_timeout()
     }
 
     // Check if playback is hung (playing but no movement since 1 second ago) for some reason
-    if (state() == PlayingState)
+    if (state() == PlayingState && !m_buffering)
     {
         if (currPos > 10)
             m_playbackProgressed = true;
         // Once playback has progressed, a frozen position counts as hung. This includes
         // a position stuck at 0, which happens when the position query starts failing
         // (e.g. a pipeline wedged at end of stream that never posted EOS).
-        if (m_positionWatchdogLastPos == currPos && m_playbackProgressed)
+        if (m_positionWatchdogLastPos == currPos)
         {
             m_positionWatchdogHungCycles++;
             m_logger->warn("{} Playback appears to be hung!  No position change for {} seconds!", m_loggingPrefix, m_positionWatchdogHungCycles);
-            if (m_positionWatchdogHungCycles >= 5)
+            // Allow extra time for the first position report.
+            if (m_positionWatchdogHungCycles >= (m_playbackProgressed ? 5 : 20))
             {
                 m_logger->warn("{} Playback has been hung for {} seconds, giving up!", m_loggingPrefix, m_positionWatchdogHungCycles);
                 emit stateChanged(EndOfMediaState);
@@ -559,6 +561,8 @@ void MediaBackend::timerSlow_timeout()
             m_positionWatchdogHungCycles = 0;
         }
         m_positionWatchdogLastPos = currPos;
+    } else {
+        m_positionWatchdogHungCycles = 0;
     }
 }
 
@@ -594,6 +598,12 @@ void MediaBackend::gstBusFunc(GstMessage *message)
 {
     switch (GST_MESSAGE_TYPE(message))
     {
+        case GST_MESSAGE_BUFFERING: {
+            gint percent = 0;
+            gst_message_parse_buffering(message, &percent);
+            m_buffering = percent < 100;
+            break;
+        }
         case GST_MESSAGE_ERROR:
         {
             GError *err;
@@ -996,6 +1006,7 @@ void MediaBackend::stopPipeline()
     gst_element_set_state(m_pipeline, GST_STATE_NULL);
     m_currentState = GST_STATE_NULL;
     m_hasVideo = false;
+    m_buffering = false;
     m_playbackProgressed = false;
     m_positionWatchdogHungCycles = 0;
     m_lastReportedDuration = -1;
