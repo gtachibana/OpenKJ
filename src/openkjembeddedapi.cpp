@@ -48,11 +48,11 @@ constexpr qint64 kLoginFailureWindowMs = 5 * 60 * 1000;
 constexpr qint64 kLoginLockoutMs = 5 * 60 * 1000;
 
 // A singer's session slides: every validation pushes expires_at back out to the
-// full window, so someone who turns up once a month never signs in twice, while a
-// token nobody has touched since ages out on its own. Thirty days is the window
+// full window, so someone who turns up even a few times a year never signs in twice,
+// while a token nobody has touched since ages out on its own. A year is the window
 // rather than something enormous because the sliding is what makes it durable -
 // the length only has to outlast the gap between two visits.
-constexpr qint64 kUserSessionTtlSecs = 60 * 60 * 24 * 30;
+constexpr qint64 kUserSessionTtlSecs = 60 * 60 * 24 * 365;
 // isValidUserSession() runs on essentially every authenticated request, and this is
 // the Qt main thread, so the slide is throttled: only write once the stored expiry
 // has drifted at least this far from full. That is one UPDATE per singer per night
